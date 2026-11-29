@@ -1,0 +1,202 @@
+@startuml
+
+title Аварийное восстановление при отказе региона C
+
+autonumber
+hide footbox
+
+actor "Ответственный\nинженер" as Engineer
+
+participant "Мониторинг" as Monitoring
+participant "Контроллер\nдеградации" as Degradation
+participant "Контроллер аварийного\nвосстановления" as Recovery
+database "etcd\n(3 узла)" as Etcd
+participant "Управление\nинфраструктурой" as Infra
+
+box "Экземпляры PostgreSQL шарда C" #EEEEEE
+    database "Регион C\nPrimary" as C
+    database "Регион A\nReplica" as A
+    database "Регион B\nReplica" as B
+end box
+
+participant "Backend" as Backend
+participant "PSP" as PSP
+
+== Штатная работа ==
+
+note over C,B
+    Владелец шарда C — регион C.
+    Версия владения: 1.
+    Статус: ACTIVE.
+end note
+
+C -> A : Репликация WAL
+C -> B : Репликация WAL
+
+== Обнаружение отказа ==
+
+note over C #FFDDDD
+    Потеря доступности региона C
+end note
+
+Monitoring -> Monitoring : Обнаружение потери связи\nи нарушения репликации
+
+Monitoring -> Degradation : Нарушение условий работы шарда C
+Degradation -> Backend : Приостановить новые покупки\nдля шарда C
+
+Monitoring -> Engineer : Оповещение об отказе
+
+note over C,B
+    Подтверждение новых критических
+    транзакций шарда C невозможно.
+    Остальные шарды продолжают работу
+    при соблюдении требований репликации.
+end note
+
+== Инициация аварийного переноса ==
+
+Engineer -> Recovery : Инициировать аварийный перенос
+
+Recovery -> Etcd : Проверить кворум и текущее владение
+Etcd --> Recovery : Результат проверки
+
+break Кворум отсутствует или владение изменилось
+    Recovery --> Engineer : Перенос запрещён
+end
+
+Recovery -> Etcd : Атомарно установить TRANSFERING\nпри owner=C, version=1, status=ACTIVE
+Etcd --> Recovery : Результат изменения
+
+break Не удалось начать процедуру переноса
+    Recovery --> Engineer : Перенос запрещён
+end
+
+== Fencing ==
+
+Recovery -> Infra : Изолировать предыдущего владельца
+
+Infra -> Infra : Отключить старый Primary,\nзапретить локальное переключение\nи прикладные операции
+
+Infra --> Recovery : Результат изоляции
+
+break Изоляция не подтверждена
+    Recovery --> Engineer : Перенос запрещён
+    note over Recovery,Backend
+        Продажи шарда C
+        остаются приостановленными.
+    end note
+end
+
+== Выбор и восстановление Primary ==
+
+Recovery -> A : Получить состояние WAL и LSN
+A --> Recovery : Состояние реплики A
+
+Recovery -> B : Получить состояние WAL и LSN
+B --> Recovery : Состояние реплики B
+
+Recovery -> Recovery : Сравнить WAL и выбрать\nнаиболее актуальную корректную реплику
+
+break Сохранность подтверждённых транзакций не гарантирована
+    Recovery --> Engineer : Перенос запрещён
+end
+
+note over A,B
+    В данном примере наиболее
+    актуальна реплика региона A.
+end note
+
+Recovery -> A : Применить сохранённый WAL\nи выполнить promotion
+
+A --> Recovery : Primary восстановлен
+
+Recovery -> Infra : Подготовить локальную реплику\nшарда C в регионе A
+Infra --> Recovery : Локальная реплика подготовлена
+
+Recovery -> B : Подключить к новому Primary
+B -> A : Установить репликацию
+
+Recovery -> A : Настроить и проверить\nсинхронную репликацию
+A --> Recovery : Результат проверки
+
+break Требования репликации не выполнены
+    Recovery --> Engineer : Возобновление продаж запрещено
+end
+
+== Проверка состояния системы ==
+
+Recovery -> Backend : Запустить восстановительные операции\nна новом Primary без открытия продаж
+
+Backend -> A : Проверить данные, резервы,\nзаказы и незавершённые операции
+
+Backend -> PSP : Сверить состояние платежей и возвратов
+PSP --> Backend : Актуальное состояние операций
+
+Backend -> A : Согласовать состояние данных
+
+Backend -> Backend : Восстановить механизмы\nдопуска к покупке
+
+Backend --> Recovery : Результат проверок
+
+break Обязательные проверки не пройдены
+    Recovery --> Engineer : Возобновление продаж запрещено
+end
+
+== Завершение переноса владения ==
+
+Recovery -> Etcd : Атомарно завершить текущий перенос\nowner=A, version=2, status=ACTIVE
+
+Etcd --> Recovery : Результат изменения
+
+break Владение не подтверждено
+    Recovery --> Engineer : Возобновление продаж запрещено
+end
+
+Etcd --> Backend : Уведомление через Watch
+
+Backend -> Backend : Обновить маршрутизацию\nшарда C на регион A
+
+Backend --> Recovery : Маршрутизация обновлена
+
+Recovery -> Degradation : Перенос успешно завершён
+
+Degradation -> Degradation : Проверить условия\nвозобновления продаж
+
+Degradation -> Backend : Разрешить продажи шарда C
+
+Recovery --> Engineer : Аварийное восстановление завершено
+
+== Восстановление региона C ==
+
+note over C #DDFFDD
+    Регион C восстановил работоспособность.
+    Запуск в режиме Primary запрещён.
+end note
+
+Monitoring -> Recovery : Регион C снова доступен
+
+Recovery -> Etcd : Получить актуального владельца
+Etcd --> Recovery : owner=A, version=2, status=ACTIVE
+
+Recovery -> Infra : Подготовить восстановление\nстарого экземпляра PostgreSQL
+
+Infra -> C : pg_rewind или повторное\nсоздание реплики
+
+Recovery -> C : Запустить в режиме Replica
+
+C -> A : Подключиться к действующему Primary
+A --> C : Репликация WAL
+
+C --> Recovery : Синхронизация завершена
+
+Recovery --> Engineer : Регион C восстановлен
+
+note over C,B
+    Владелец шарда C — регион A.
+    Регион C работает как реплика.
+
+    Возврат владения возможен
+    отдельной плановой процедурой.
+end note
+
+@enduml
